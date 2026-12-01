@@ -1,4 +1,4 @@
-// managed by glass-factory kit v1.5.0 (4833ed1), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
+// managed by glass-factory kit v1.7.0 (b1dd4e5), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
 import fs from 'node:fs';
 import { test as base, expect } from '@playwright/test';
 

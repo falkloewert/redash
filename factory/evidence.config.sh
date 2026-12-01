@@ -9,8 +9,7 @@ APP_URL=http://web:5000
 MOCK_URL=http://slack-mock:8080
 APP_PORT_VAR=FACTORY_WEB_PORT
 MOCK_PORT_VAR=FACTORY_SLACK_PORT
-# The runner makes only the two ports above ephemeral; Mailpit's host port too, or parallel runs collide.
-SANDBOX_ENV="FACTORY_MAIL_PORT=0"
+# Since kit v1.7.0 the runner makes every ${VAR:-port} host port ephemeral (also Mailpit's FACTORY_MAIL_PORT).
 
 # The browser loads the user's avatar from Gravatar: a local image instead (factory/fixtures).
 ROUTED_FIXTURES="https://www.gravatar.com/** => /fixtures/avatar.png"

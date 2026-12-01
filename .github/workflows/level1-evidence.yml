@@ -1,4 +1,4 @@
-# managed by glass-factory kit v1.5.0 (4833ed1), rendered by install.sh from factory/evidence.config.sh: do not edit; change the config and run install.sh --update
+# managed by glass-factory kit v1.7.0 (b1dd4e5), rendered by install.sh from factory/evidence.config.sh: do not edit; change the config and run install.sh --update
 # Level 1 Evidence PR Workflow (rendered from the glass-factory kit template by install.sh)
 #
 # Runs factory/evidence/run-evidence.sh and publishes the proof on the pull request.

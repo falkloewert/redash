@@ -1,0 +1,3 @@
+- Slack webhook mock is **docs-based**, not checked against the real service (`factory/mocks/slack/contract.md`: Slack API docs, read 2026-12-01; no workspace, no credential). Rendering in real Slack is unproven, including whether attachment `fields[].value` applies mrkdwn to `*`, `_`, `~` in query data (unchanged behaviour).
+- Mattermost, webhook, PagerDuty, Datadog, Chatwork, Webex and Discord destinations use the same HTML escaping: not fixed, not tested by this change.
+- E-mail subject escaping with special characters (the e2e subject has none).
