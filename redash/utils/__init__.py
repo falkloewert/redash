@@ -148,8 +148,9 @@ def mustache_render(template, context=None, **kwargs):
     return renderer.render(template, context, **kwargs)
 
 
-def mustache_render_escape(template, context=None, **kwargs):
-    renderer = pystache.Renderer()
+def mustache_render_escape(template, context=None, escape=None, **kwargs):
+    # escape=None: pystache's default, HTML escaping of every {{value}}.
+    renderer = pystache.Renderer(escape=escape)
     return renderer.render(template, context, **kwargs)
 
 

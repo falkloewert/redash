@@ -202,13 +202,12 @@ def test_asana_notify_calls_requests_post():
 
 
 def test_slack_notify_calls_requests_post():
-    alert = mock.Mock(spec_set=["id", "name", "custom_subject", "custom_body", "render_template"])
+    alert = mock.Mock(spec_set=["id", "name", "render_custom_subject", "render_custom_body"])
     alert.id = 1
     alert.name = "Test Alert"
-    alert.custom_subject = "Test custom subject"
-    alert.custom_body = "Test custom body"
+    alert.render_custom_subject = mock.Mock(return_value="Test custom subject")
+    alert.render_custom_body = mock.Mock(return_value="Test custom body")
 
-    alert.render_template = mock.Mock(return_value={"Rendered": "template"})
     query = mock.Mock()
     query.id = 1
 
@@ -252,6 +251,54 @@ def test_slack_notify_calls_requests_post():
         )
 
         assert mock_response.status_code == 204
+
+
+class TestSlackCustomTemplate(BaseTestCase):
+    # getredash/redash#7362: Slack shows HTML entities such as &#x27; literally.
+    def test_quotes_stay_plain_and_slack_control_characters_are_escaped(self):
+        result = self.factory.create_query_result(
+            data={
+                "rows": [{"info": 'o\'brien said "R&D <ok>"'}],
+                "columns": [{"name": "info", "type": "string"}],
+            }
+        )
+        query = self.factory.create_query(latest_query_data_id=result.id)
+        alert = self.factory.create_alert(
+            query_rel=query,
+            options={
+                "selector": "first",
+                "op": "equals",
+                "column": "info",
+                "value": "x",
+                "custom_subject": "Alert: {{QUERY_RESULT_VALUE}}",
+                "custom_body": "Rows: {{QUERY_RESULT_ROWS}}",
+            },
+        )
+        options = {"url": "https://hooks.slack.com/services/T000/B000/XXXX"}
+
+        with mock.patch("redash.destinations.slack.requests.post") as mock_post:
+            mock_post.return_value = mock.Mock(status_code=200)
+            Slack(options).notify(alert, query, None, Alert.TRIGGERED_STATE, None, "http://host", {}, options)
+
+        attachment = json.loads(mock_post.call_args.kwargs["data"])["attachments"][0]
+        self.assertEqual(attachment["text"], 'Alert: o\'brien said "R&amp;D &lt;ok&gt;"')
+        self.assertEqual(attachment["fields"][2]["value"], "Rows: [{'info': 'o\\'brien said \"R&amp;D &lt;ok&gt;\"'}]")
+
+    def test_email_rendering_still_escapes_html(self):
+        result = self.factory.create_query_result(
+            data={"rows": [{"info": "o'brien <b>"}], "columns": [{"name": "info", "type": "string"}]}
+        )
+        alert = self.factory.create_alert(
+            query_rel=self.factory.create_query(latest_query_data_id=result.id),
+            options={
+                "selector": "first",
+                "op": "equals",
+                "column": "info",
+                "value": "x",
+                "custom_body": "{{QUERY_RESULT_VALUE}}",
+            },
+        )
+        self.assertEqual(alert.custom_body, "o&#x27;brien &lt;b&gt;")
 
 
 def test_webex_notify_calls_requests_post():
