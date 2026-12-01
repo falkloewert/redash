@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# managed by glass-factory kit v1.5.0 (4833ed1), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
+# managed by glass-factory kit v1.7.0 (b1dd4e5), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
 # Shared by run-evidence.sh and install.sh (and the kit self-test): loads factory/evidence.config.sh
 # on top of the kit defaults. Source it, do not execute it.
 

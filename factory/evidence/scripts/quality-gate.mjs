@@ -1,4 +1,4 @@
-// managed by glass-factory kit v1.5.0 (4833ed1), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
+// managed by glass-factory kit v1.7.0 (b1dd4e5), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -231,8 +231,11 @@ async function main() {
   const minStepLeadSeconds = Number(process.env.MIN_STEP_LEAD_SECONDS || 0.8);
   const minStepHoldSeconds = Number(process.env.MIN_STEP_HOLD_SECONDS || 1.4);
   const minActionGapSeconds = Number(process.env.MIN_ACTION_GAP_SECONDS || 0.8);
-  const minSanitySeconds = Number(process.env.MIN_SANITY_SECONDS || 3);
-  const maxSanitySeconds = Number(process.env.MAX_SANITY_SECONDS || 180);
+  // Video length (skill level1-evidence, Step 3, names the same limits): total, longest step, video outside steps
+  const minVideoSeconds = Number(process.env.MIN_VIDEO_SECONDS || 3);
+  const maxVideoSeconds = Number(process.env.MAX_VIDEO_SECONDS || 45);
+  const maxStepSeconds = Number(process.env.MAX_STEP_SECONDS || 15);
+  const maxIdleSeconds = Number(process.env.MAX_IDLE_SECONDS || 5);
   // Smooth, readable inline preview & full-resolution screenshot rules
   const minGifFps = Number(process.env.MIN_GIF_FPS || 10);
   const minGifWidth = Number(process.env.MIN_GIF_WIDTH || 800);
@@ -355,13 +358,7 @@ async function main() {
     // 6. Step-pacing readability guard (governs per-step readability & resting hold instead of rigid total seconds)
     const pacingIssues = [];
     let stepList = [];
-    if (mp4Meta) {
-      if (mp4Meta.durationSeconds < minSanitySeconds || mp4Meta.durationSeconds > maxSanitySeconds) {
-        pacingIssues.push(
-          `Video duration ${mp4Meta.durationSeconds}s outside sanity bounds [${minSanitySeconds}s, ${maxSanitySeconds}s]`
-        );
-      }
-    } else {
+    if (!mp4Meta) {
       pacingIssues.push('No probed MP4 duration available');
     }
 
@@ -409,7 +406,53 @@ async function main() {
         : pacingIssues.join('; ')
     );
 
-    // 7. Inline preview quality: smooth high-res GIF (>=10fps, >=800px) + full-res (>=1000px) step screenshots embedded
+    // 6b. Focused video: total length, longest step, and video outside any step (page loads, waits between steps)
+    const lengthIssues = [];
+    const stepSeconds = Number(stepList.reduce((sum, s) => sum + Number(s.durationSeconds || 0), 0).toFixed(2));
+    const idleSeconds = mp4Meta ? Number(Math.max(0, mp4Meta.durationSeconds - stepSeconds).toFixed(2)) : 0;
+    if (!mp4Meta || stepList.length === 0) {
+      lengthIssues.push('No probed MP4 duration or recorded steps available');
+    } else {
+      if (mp4Meta.durationSeconds < minVideoSeconds || mp4Meta.durationSeconds > maxVideoSeconds) {
+        lengthIssues.push(`Video ${mp4Meta.durationSeconds}s outside [${minVideoSeconds}s, ${maxVideoSeconds}s] (1 ticket = 1 focused video)`);
+      }
+      for (const s of stepList) {
+        if (Number(s.durationSeconds || 0) > maxStepSeconds) {
+          lengthIssues.push(`Step ${s.step} takes ${s.durationSeconds}s (> ${maxStepSeconds}s: split it, or log in before markReady() if the login is not part of the ticket)`);
+        }
+      }
+      if (idleSeconds > maxIdleSeconds) {
+        // The rest is after the last step, or before createProofSession (not trimmed by markReady).
+        const gaps = stepList.filter((s) => Number(s.idleBeforeSeconds || 0) >= 0.5);
+        const untracked = idleSeconds - stepList.reduce((sum, s) => sum + Number(s.idleBeforeSeconds || 0), 0);
+        const where = gaps.map((s) => `before step ${s.step} ${s.idleBeforeSeconds}s`);
+        if (untracked >= 0.5) where.push(`after the last step or before createProofSession ${untracked.toFixed(2)}s`);
+        lengthIssues.push(
+          `${idleSeconds}s of the video are outside any step (> ${maxIdleSeconds}s)${where.length ? `: ${where.join(', ')}` : ''}; wait for page loads and workers inside a step or before markReady()`
+        );
+      }
+    }
+    addCheck(
+      'proof_video_length',
+      lengthIssues.length === 0,
+      lengthIssues.length === 0
+        ? `Video ${mp4Meta.durationSeconds}s in [${minVideoSeconds}s, ${maxVideoSeconds}s] = ${stepSeconds}s in ${stepList.length} steps (longest ${Math.max(...stepList.map((s) => Number(s.durationSeconds || 0)))}s <= ${maxStepSeconds}s) + ${idleSeconds}s outside steps (<= ${maxIdleSeconds}s)`
+        : lengthIssues.join('; ')
+    );
+
+    // 6c. Every step screenshot shows the step banner (a navigation inside a step must not lose it)
+    const bannerless = stepList.filter((s) => s.bannerVisible !== true).map((s) => s.step);
+    addCheck(
+      'step_banner_visible',
+      stepList.length > 0 && bannerless.length === 0,
+      stepList.length === 0
+        ? 'No recorded steps'
+        : bannerless.length === 0
+          ? `Step banner on screen at the end of all ${stepList.length} steps`
+          : `Step banner missing at the end of step(s) ${bannerless.join(', ')} (proof-steps.json bannerVisible; a page that replaces its body needs session.refreshBanner())`
+    );
+
+    // 7. Inline preview quality: smooth high-res GIF (>=10fps, >=800px) + step screenshots at video size embedded
     const previewIssues = [];
     const gifPath = path.join(previewDir, 'proof-preview.gif');
     const gifStat = await statSafe(gifPath);
@@ -453,6 +496,18 @@ async function main() {
           if (shotMeta.width < minShotWidth) {
             previewIssues.push(`${shotRel} too low-res for zoom (${shotMeta.width}px < ${minShotWidth}px)`);
           }
+          // A step screenshot shows the frame of the video: same size, or (fullPage opt-in) same width and taller.
+          if (mp4Meta) {
+            const sizeOk = s.fullPage
+              ? shotMeta.width === mp4Meta.width && shotMeta.height >= mp4Meta.height
+              : shotMeta.width === mp4Meta.width && shotMeta.height === mp4Meta.height;
+            if (!sizeOk) {
+              previewIssues.push(
+                `${shotRel} is ${shotMeta.width}x${shotMeta.height}, video is ${mp4Meta.width}x${mp4Meta.height}` +
+                  (s.fullPage ? ' (fullPage: same width, at least as tall)' : ' (use the viewport, or finishStep({ fullPage: true }) for this step)')
+              );
+            }
+          }
         } catch (err) {
           previewIssues.push(`ffprobe failed on ${shotRel}: ${err.message}`);
         }
@@ -466,7 +521,7 @@ async function main() {
       'inline_preview_quality',
       previewIssues.length === 0,
       previewIssues.length === 0
-        ? `GIF ${gifMeta.width}x${gifMeta.height} @ ${gifMeta.fps}fps (${gifStat.size} B) + ${stepList.length} full-res (>=${minShotWidth}px) step screenshots + direct MP4 link embedded`
+        ? `GIF ${gifMeta.width}x${gifMeta.height} @ ${gifMeta.fps}fps (${gifStat.size} B) + ${stepList.length} step screenshots (${stepList.filter((s) => s.fullPage).length} fullPage) at video size (${mp4Meta ? `${mp4Meta.width}x${mp4Meta.height}` : 'n/a'}) + direct MP4 link embedded`
         : previewIssues.join('; ')
     );
   }

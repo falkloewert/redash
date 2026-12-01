@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# managed by glass-factory kit v1.5.0 (4833ed1), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
+# managed by glass-factory kit v1.7.0 (b1dd4e5), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
 set -euo pipefail
 
 # Level 0 + Level 1 evidence run for a project's factory sandbox, inside isolated Docker containers:
@@ -11,7 +11,7 @@ set -euo pipefail
 #    regression + proof projects, H.264 proof.mp4, GIF preview, step screenshots,
 #    EVIDENCE.md, deterministic quality gate (quality-gate.json)
 # 4. Tears everything down (containers, volumes, ephemeral images) unless --keep
-# Exit code 0 only if every part and the strict quality gate pass.
+# Exit code 0 only if every part and the strict quality gate pass (--e2e-only never exits 0).
 #
 # Project-specific values live in factory/evidence.config.sh (see README.md next to this file).
 
@@ -30,14 +30,18 @@ cd "$REPO_ROOT"
 dc() { docker compose --progress plain -f "$COMPOSE_PATH" "$@"; }
 
 KEEP_RUNNING=false
+E2E_ONLY=false
 CUSTOM_OUT=""
 
 usage() {
   cat <<EOT
-Usage: $RUN_PATH [--keep] [--out <dir>]
+Usage: $RUN_PATH [--keep] [--e2e-only] [--out <dir>]
 
 Options:
   --keep        Keep the sandbox containers running (loopback ports are printed at the end)
+  --e2e-only    Iterate on specs: only Playwright, against the sandbox a --keep run left running
+                (no start, no unit or smoke checks, no quality gate). The report always says FAIL:
+                a verdict needs the full run.
   --out <dir>   Write evidence artifacts to <dir> instead of ${FACTORY_DIR#"$REPO_ROOT"/}/artifacts.
                 The folder is wiped on every run, so it must be empty or a
                 previous evidence folder (marker file .evidence-artifacts).
@@ -48,6 +52,11 @@ EOT
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --keep)
+      KEEP_RUNNING=true
+      shift
+      ;;
+    --e2e-only)
+      E2E_ONLY=true
       KEEP_RUNNING=true
       shift
       ;;
@@ -123,15 +132,61 @@ case "$COMPOSE_PROJECT_NAME" in
     exit 2
     ;;
 esac
-for port_var in "$APP_PORT_VAR" "$MOCK_PORT_VAR"; do
-  [[ -z "$port_var" ]] || export "$port_var=${!port_var:-0}"
-done
 # Sandbox env (e.g. a slower mock tick for the video): the caller's value wins.
 for pair in $SANDBOX_ENV; do
   [[ "${pair%%=*}" =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || { echo "[evidence] Error: bad SANDBOX_ENV entry '$pair'" >&2; exit 2; }
   key="${pair%%=*}"
   [[ -n "${!key+x}" ]] || export "$pair"
 done
+# Every host port the compose file takes from a variable ("127.0.0.1:${FACTORY_MAIL_PORT:-18502}:8025") is set
+# to 0 (ephemeral) unless the caller or SANDBOX_ENV set it; a fixed host port would collide in parallel runs.
+# PORT_MAP lines "<variable> <service> <container port>": the smoke command gets the real host port of each.
+PORT_RE='\$\{([A-Za-z_][A-Za-z0-9_]*)(:?[-?][^}]*)?\}:([0-9]+)([^0-9-]|$)'
+PORT_MAP=""
+port_svc="" port_in_services=false port_item_var="" port_item_target=""
+while IFS= read -r line || [[ -n "$line" ]]; do
+  line="${line%%[[:space:]]#*}"
+  if [[ "$line" =~ ^[^[:space:]] ]]; then
+    [[ "$line" =~ ^services:[[:space:]]*$ ]] && port_in_services=true || port_in_services=false
+    continue
+  fi
+  [[ "$port_in_services" == "true" ]] || continue
+  if [[ "$line" =~ ^\ \ ([A-Za-z0-9_.-]+):[[:space:]]*$ ]]; then port_svc="${BASH_REMATCH[1]}"; continue; fi
+  # Long syntax: "- target: 80" and "published: ${VAR:-1}" in one list item, either order.
+  [[ ! "$line" =~ ^[[:space:]]*-[[:space:]] ]] || { port_item_var="" port_item_target=""; }
+  [[ ! "$line" =~ (^|[[:space:]-])target:[[:space:]]*[\"\']?([0-9]+) ]] || port_item_target="${BASH_REMATCH[2]}"
+  [[ ! "$line" =~ (^|[[:space:]-])published:[[:space:]]*[\"\']?\$\{([A-Za-z_][A-Za-z0-9_]*) ]] || port_item_var="${BASH_REMATCH[2]}"
+  if [[ -n "$port_item_var" && -n "$port_item_target" ]]; then
+    PORT_MAP+="$port_item_var $port_svc $port_item_target"$'\n'
+    port_item_var="" port_item_target=""
+    continue
+  fi
+  # Short syntax, also several in a flow list: "${VAR:-1}:80" (the host variable right before ":<container port>").
+  rest="$line" found=false
+  while [[ "$rest" =~ $PORT_RE ]]; do
+    PORT_MAP+="${BASH_REMATCH[1]} $port_svc ${BASH_REMATCH[3]}"$'\n'
+    found=true
+    rest="${rest#*"${BASH_REMATCH[0]}"}"
+  done
+  if [[ "$found" == "false" && "$line" =~ ^[[:space:]]*-[[:space:]]*[\"\']?([0-9.]+:)?[0-9]+:[0-9]+ ]]; then
+    echo "[evidence] Warning: fixed host port in $COMPOSE_FILE (${line#"${line%%[![:space:]]*}"}): parallel runs collide; write it as \${SOME_PORT:-<port>}" >&2
+  elif [[ "$found" == "false" && "$line" =~ \$\{[^}]*\}:[0-9] ]]; then
+    echo "[evidence] Warning: port line not understood in $COMPOSE_FILE (${line#"${line%%[![:space:]]*}"}): its host port stays as it is" >&2
+  fi
+done < "$COMPOSE_PATH"
+PORT_VARS="$(cut -d' ' -f1 <<< "$PORT_MAP" | sed '/^$/d' | sort -u | tr '\n' ' ')"
+for port_var in $APP_PORT_VAR $MOCK_PORT_VAR $PORT_VARS; do
+  export "$port_var=${!port_var:-0}"
+done
+# host_port_args: "<variable>=<host port>" for every variable of PORT_MAP, as published by the running sandbox.
+host_port_args() {
+  local var svc cport hp
+  while read -r var svc cport; do
+    [[ -n "$var" ]] || continue
+    hp="$(dc port "$svc" "$cport" 2>/dev/null | tail -n 1 | sed 's/.*://' || true)"
+    echo "$var=${hp:-?}"
+  done <<< "$PORT_MAP"
+}
 
 # Host ports are only needed for --keep output and the smoke command: resolved from the service
 # name and port of the browser-facing URLs (http://<service>:<port>).
@@ -141,7 +196,9 @@ APP_HOST_PORT="?"
 MOCK_HOST_PORT="?"
 
 cleanup() {
-  if [[ "$KEEP_RUNNING" == "false" ]]; then
+  if [[ "$E2E_ONLY" == "true" ]]; then
+    return 0
+  elif [[ "$KEEP_RUNNING" == "false" ]]; then
     echo "[evidence] Tearing down isolated sandbox containers and volumes (project: $COMPOSE_PROJECT_NAME)..."
     if [[ "$CLEANUP_RMI_LOCAL" == "true" ]]; then
       dc --profile evidence down -v --remove-orphans --rmi local >/dev/null 2>&1 || true
@@ -152,6 +209,7 @@ cleanup() {
     echo "[evidence] Sandbox kept running (--keep, project: $COMPOSE_PROJECT_NAME):"
     echo "           App:            http://127.0.0.1:${APP_HOST_PORT}"
     echo "           Mock inspector: http://127.0.0.1:${MOCK_HOST_PORT}"
+    [[ -z "$PORT_MAP" ]] || echo "           Host ports:     $(host_port_args | tr '\n' ' ')"
     echo "           Stop later:     cd \"$REPO_ROOT\" && COMPOSE_PROJECT_NAME=\"$COMPOSE_PROJECT_NAME\" docker compose -f \"$COMPOSE_FILE\" --profile evidence down -v"
   fi
 }
@@ -170,6 +228,12 @@ if [[ -f "$WORKFLOW_FILE" ]]; then
       [[ "${GITHUB_ACTIONS:-}" != "true" ]] || exit 2
     fi
   done
+fi
+
+# --e2e-only needs the sandbox of a --keep run; checked before the artifacts folder is wiped.
+if [[ "$E2E_ONLY" == "true" && -z "$(dc ps --status running -q 2>/dev/null)" ]]; then
+  echo "[evidence] Error: no running sandbox for project $COMPOSE_PROJECT_NAME; start one with $RUN_PATH --keep" >&2
+  exit 2
 fi
 
 # Only wipe a folder this script created (marker) or an empty one.
@@ -230,8 +294,63 @@ else
   : > "$ARTIFACTS_DIR/changed-files.txt"
 fi
 
+# What the proof cannot show (docs-based mocks, untested targets): the report copies it into "Unproven Scope".
+[[ ! -f "$FACTORY_DIR/UNPROVEN.md" ]] || cp "$FACTORY_DIR/UNPROVEN.md" "$ARTIFACTS_DIR/unproven.md"
+
+if [[ "$E2E_ONLY" == "true" ]]; then
+  echo "[evidence] E2E-only iteration against the running sandbox (project: $COMPOSE_PROJECT_NAME)..."
+  evidence_container_env_args
+  set +e
+  LOCAL_UID="$(id -u)" LOCAL_GID="$(id -g)" \
+    dc --profile evidence run -T --rm --build --no-deps "${EVIDENCE_ENV_ARGS[@]}" -e EVIDENCE_OUT=/artifacts -e HOME=/tmp evidence \
+    sh -c 'npx playwright test; s=$?; node scripts/generate-report.mjs; exit $s'
+  E2E_EXIT=$?
+  set -e
+  # Never a verdict: line 1 says FAIL whatever the specs did, and there is no passing gate file.
+  if [[ -s "$ARTIFACTS_DIR/EVIDENCE.md" ]]; then
+    { echo "# Level 1 Evidence Report – FAIL"; echo ""
+      echo "**E2E-only iteration run (\`--e2e-only\`): no unit or smoke checks, no quality gate, sandbox not fresh. Not a verdict; run without \`--e2e-only\` for one.**"
+      tail -n +2 "$ARTIFACTS_DIR/EVIDENCE.md"; } > "$ARTIFACTS_DIR/EVIDENCE.md.tmp"
+    mv "$ARTIFACTS_DIR/EVIDENCE.md.tmp" "$ARTIFACTS_DIR/EVIDENCE.md"
+  fi
+  printf '{\n  "ok": false,\n  "mode": "e2e-only",\n  "checks": [\n    { "id": "full_run", "ok": false, "detail": "--e2e-only iteration run, not a verdict" }\n  ]\n}\n' > "$ARTIFACTS_DIR/quality-gate.json"
+  # Exit 3, not 0, when Playwright passed: a wrapper that only reads the exit code must not take this for a PASS.
+  [[ "$E2E_EXIT" -ne 0 ]] || E2E_EXIT=3
+  echo "[evidence] E2E-only: exit $E2E_EXIT (3 = Playwright passed; not a verdict). Report: $ARTIFACTS_DIR/EVIDENCE.md, video: $ARTIFACTS_DIR/videos/proof.mp4"
+  exit "$E2E_EXIT"
+fi
+
 echo "[evidence] Starting Level 0 sandbox (project: $COMPOSE_PROJECT_NAME)..."
-dc up -d --build --wait
+set +e
+dc up -d --build --wait 2>&1 | tee "$ARTIFACTS_DIR/sandbox-start.log"
+UP_EXIT="${PIPESTATUS[0]}"
+set -e
+if [[ "$UP_EXIT" -ne 0 ]]; then
+  # No tests ran: still leave a FAIL report for the human (and the CI comment), not only a log.
+  {
+    echo "# Level 1 Evidence Report – FAIL"
+    echo ""
+    echo "## Failure Details"
+    echo ""
+    echo "- **Sandbox start failed:** \`docker compose up -d --build --wait\` exited $UP_EXIT (project \`$COMPOSE_PROJECT_NAME\`). No unit or E2E test ran. Last lines of \`sandbox-start.log\`:"
+    echo ""
+    echo '```text'
+    grep -v '^[[:space:]]*$' "$ARTIFACTS_DIR/sandbox-start.log" | tail -n 25 | cut -c1-1000
+    echo '```'
+    echo ""
+    echo "- **Containers** (\`docker compose ps -a\`):"
+    echo ""
+    echo '```text'
+    dc ps -a 2>&1 | cut -c1-300 || true
+    echo '```'
+    echo ""
+    echo "- **Changed files** (not classified, the evidence container never ran):"
+    sed 's/.*/  - `&`/' "$ARTIFACTS_DIR/changed-files.txt"
+  } > "$ARTIFACTS_DIR/EVIDENCE.md"
+  printf '{\n  "ok": false,\n  "mode": "sandbox-start-failed",\n  "checks": [\n    { "id": "sandbox_started", "ok": false, "detail": "docker compose up exited %d, see sandbox-start.log" }\n  ]\n}\n' "$UP_EXIT" > "$ARTIFACTS_DIR/quality-gate.json"
+  echo "[evidence] FAIL – sandbox did not start (docker compose up exit $UP_EXIT); report: $ARTIFACTS_DIR/EVIDENCE.md" >&2
+  exit 1
+fi
 
 APP_HOST_PORT="$(dc port "$(url_host "$APP_URL")" "$(url_port "$APP_URL")" 2>/dev/null | tail -n 1 | sed 's/.*://' || true)"
 MOCK_HOST_PORT="$(dc port "$(url_host "$MOCK_URL")" "$(url_port "$MOCK_URL")" 2>/dev/null | tail -n 1 | sed 's/.*://' || true)"
@@ -301,7 +420,16 @@ case "$UNIT_RUNNER" in
     printf '%s\n' "$UNIT_OUT"
     UNIT_CASES=0
     UNIT_CASE_FAILS=0
+    AWAIT_LOCATION=false
     while IFS= read -r line; do
+      # The test file of a failing top-level case ("  location: '<file:line:col>'" in its YAML block, node:test
+      # and the Go converter), kept for the report: is the failing test touched by this change?
+      if [[ "$AWAIT_LOCATION" == "true" && "$line" =~ ^\ \ location:\ \'?([^\']+)\'?$ ]]; then
+        TAP_BODY+="  ---"$'\n'"  location: '${BASH_REMATCH[1]}'"$'\n'"  ..."$'\n'
+        AWAIT_LOCATION=false
+        continue
+      fi
+      [[ "$line" != "  ..." ]] || AWAIT_LOCATION=false
       # Top-level cases, and nested ones (indented, e.g. inside describe) only when they carry a
       # SKIP/TODO directive: their parent reports pass/fail, but a nested skip must not go unseen.
       if [[ "$line" =~ ^([[:space:]]*)(ok|not\ ok)(\ [0-9]+)?\ -\ (.+)$ ]]; then
@@ -314,7 +442,11 @@ case "$UNIT_RUNNER" in
         fails_before=$T_FAIL
         tap_case "$result" "$name"
         UNIT_CASES=$((UNIT_CASES + 1))
-        [[ "$T_FAIL" -eq "$fails_before" ]] || UNIT_CASE_FAILS=$((UNIT_CASE_FAILS + 1))
+        AWAIT_LOCATION=false
+        if [[ "$T_FAIL" -ne "$fails_before" ]]; then
+          UNIT_CASE_FAILS=$((UNIT_CASE_FAILS + 1))
+          AWAIT_LOCATION=true
+        fi
       fi
     done <<< "$UNIT_OUT"
     if [[ "$UNIT_CASES" -eq 0 || ( "$UNIT_CMD_EXIT" -ne 0 && "$UNIT_CASE_FAILS" -eq 0 ) ]]; then
@@ -333,6 +465,7 @@ if [[ -n "$SMOKE_CMD" ]]; then
   smoke_env=(EVIDENCE_APP_PORT="$APP_HOST_PORT" EVIDENCE_MOCK_PORT="$MOCK_HOST_PORT")
   [[ -z "$APP_PORT_VAR" ]] || smoke_env+=("$APP_PORT_VAR=$APP_HOST_PORT")
   [[ -z "$MOCK_PORT_VAR" ]] || smoke_env+=("$MOCK_PORT_VAR=$MOCK_HOST_PORT")
+  while IFS= read -r pair; do [[ -z "$pair" ]] || smoke_env+=("$pair"); done < <(host_port_args)
   set +e
   env "${smoke_env[@]}" bash -c "$SMOKE_CMD" 2>&1 | tee "$ARTIFACTS_DIR/smoke.log"
   SMOKE_EXIT="${PIPESTATUS[0]}"

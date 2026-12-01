@@ -1,0 +1,20 @@
+not ok 1 - example.com/fixture/broken (package failed: build error, panic or TestMain)
+  ---
+  location: 'example.com/fixture/broken'
+  ...
+ok 2 - example.com/fixture/calc TestPass
+not ok 3 - example.com/fixture/calc TestFail
+  ---
+  location: 'example.com/fixture/calc'
+  ...
+ok 4 - example.com/fixture/calc TestSkip # SKIP
+ok 5 - example.com/fixture/calc TestTable/ok_case
+not ok 6 - example.com/fixture/calc TestTable/bad_case
+  ---
+  location: 'example.com/fixture/calc'
+  ...
+not ok 7 - example.com/fixture/calc TestTable
+  ---
+  location: 'example.com/fixture/calc'
+  ...
+1..7

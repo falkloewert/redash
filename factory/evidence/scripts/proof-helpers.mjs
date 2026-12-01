@@ -1,4 +1,4 @@
-// managed by glass-factory kit v1.5.0 (4833ed1), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
+// managed by glass-factory kit v1.7.0 (b1dd4e5), do not edit; change factory/evidence.config.sh or factory/evidence/tests/
 import fs from 'node:fs/promises';
 import path from 'node:path';
 
@@ -7,7 +7,8 @@ import path from 'node:path';
  * - Enforces readable per-step pacing & end-state resting pauses (instead of arbitrary total duration)
  * - Uses genuine character-by-character typing (`pressSequentially`) and clear click rings
  * - Records `trimStartSeconds` after initial data loads so frame 1 never flashes an empty 0/0/0 state
- * - Captures full-resolution (1280x720) result screenshots & writes `proof-steps.json` for quality-gate.mjs
+ * - Captures viewport (1280x720, same frame as the video) result screenshots & writes `proof-steps.json` for quality-gate.mjs
+ * - Keeps the step banner across navigations inside a step and records whether it was on screen for the screenshot
  */
 
 // Viewer pacing inside a step: ring shown before each action, pause after it so the result can be read.
@@ -153,9 +154,18 @@ export async function humanType(page, locator, value, { charDelayMs = 32, holdAf
 export function createProofSession(page, { outDir, screenshotDir }) {
   const sessionStartMs = Date.now();
   let trimStartSeconds = 0;
+  // End of the previous step (or the video start): the time up to the next beginStep is video without a step.
+  let lastStepEndMs = sessionStartMs;
   let activeStep = null;
   const completedSteps = [];
   actionLog.length = 0;
+
+  // A navigation inside a step (login redirect, page.goto, reload) loads a new document without the banner:
+  // put it back as soon as the new document is there.
+  page.on('domcontentloaded', () => {
+    if (!activeStep) return;
+    showStepBanner(page, `Step ${activeStep.step}/${activeStep.total}`, activeStep.title).catch(() => {});
+  });
 
   return {
     /**
@@ -164,30 +174,35 @@ export function createProofSession(page, { outDir, screenshotDir }) {
     markReady() {
       const elapsedMs = Math.max(0, Date.now() - sessionStartMs - 80);
       trimStartSeconds = Number((elapsedMs / 1000).toFixed(2));
+      lastStepEndMs = Date.now();
     },
 
     async beginStep(stepNumber, totalSteps, title, { leadInMs = 1000 } = {}) {
       const startedAtMs = Date.now();
-      await showStepBanner(page, `Step ${stepNumber}/${totalSteps}`, title);
-      if (leadInMs > 0) {
-        await page.waitForTimeout(leadInMs);
-      }
-      const actualLeadMs = Date.now() - startedAtMs;
+      // Active before the banner: a navigation that lands during the lead-in gets the banner back too.
       activeStep = {
         step: stepNumber,
         total: totalSteps,
         title,
         startedAtMs,
-        leadInSeconds: Number((actualLeadMs / 1000).toFixed(2)),
+        idleBeforeSeconds: Number((Math.max(0, startedAtMs - lastStepEndMs) / 1000).toFixed(2)),
       };
+      await showStepBanner(page, `Step ${stepNumber}/${totalSteps}`, title);
+      if (leadInMs > 0) {
+        await page.waitForTimeout(leadInMs);
+      }
+      activeStep.leadInSeconds = Number(((Date.now() - startedAtMs) / 1000).toFixed(2));
     },
 
+    // Navigations inside a step restore the banner on their own; this is for pages that replace the whole body.
     async refreshBanner() {
       if (!activeStep) return;
       await showStepBanner(page, `Step ${activeStep.step}/${activeStep.total}`, activeStep.title);
     },
 
-    async finishStep({ screenshotFile, assertion, minStepMs = 3000, holdEndMs = 1800 }) {
+    // fullPage: true captures the whole scrolled page for this step (opt-in); by default the screenshot shows
+    // exactly the viewport the video shows, and the quality gate checks that it has the video's size.
+    async finishStep({ screenshotFile, assertion, minStepMs = 3000, holdEndMs = 1800, fullPage = false }) {
       if (!activeStep) {
         throw new Error('finishStep called without an active step');
       }
@@ -202,6 +217,8 @@ export function createProofSession(page, { outDir, screenshotDir }) {
 
       const endHoldMs = Date.now() - holdStartMs;
       const totalStepMs = Date.now() - activeStep.startedAtMs;
+      // The screenshot below is video outside the step: it counts towards the next step's idleBeforeSeconds.
+      lastStepEndMs = Date.now();
 
       const stepActions = actionLog.filter((a) => a.start >= activeStep.startedAtMs);
       const actionGapsMs = stepActions.slice(1).map((a, i) => a.start - stepActions[i].end);
@@ -209,10 +226,16 @@ export function createProofSession(page, { outDir, screenshotDir }) {
         ? Number((Math.min(...actionGapsMs) / 1000).toFixed(2))
         : null;
 
+      // The gate fails a step whose screenshot (and so probably its video frames) lost the banner.
+      const bannerVisible = await page
+        .locator('#factory-proof-banner')
+        .isVisible()
+        .catch(() => false);
+
       await fs.mkdir(screenshotDir, { recursive: true });
       await page.screenshot({
         path: path.join(screenshotDir, screenshotFile),
-        fullPage: true,
+        fullPage,
       });
 
       completedSteps.push({
@@ -221,6 +244,9 @@ export function createProofSession(page, { outDir, screenshotDir }) {
         title: activeStep.title,
         assertion,
         screenshot: `screenshots/${screenshotFile}`,
+        ...(fullPage ? { fullPage: true } : {}),
+        bannerVisible,
+        idleBeforeSeconds: activeStep.idleBeforeSeconds,
         leadInSeconds: activeStep.leadInSeconds,
         actionCount: stepActions.length,
         minActionGapSeconds,

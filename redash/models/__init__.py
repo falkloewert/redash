@@ -1051,7 +1051,8 @@ class Alert(TimestampMixin, BelongsToOrgMixin, db.Model):
     def subscribers(self):
         return User.query.join(AlertSubscription).filter(AlertSubscription.alert == self)
 
-    def render_template(self, template):
+    def render_template(self, template, escape=None):
+        """escape: applied to every {{value}}; None HTML-escapes (e-mail). Plain-text destinations pass their own."""
         if template is None:
             return ""
 
@@ -1081,17 +1082,23 @@ class Alert(TimestampMixin, BelongsToOrgMixin, db.Model):
             "QUERY_RESULT_COLS": data["columns"],
             "QUERY_RESULT_TABLE": result_table,
         }
-        return mustache_render_escape(template, context)
+        return mustache_render_escape(template, context, escape=escape)
+
+    def render_custom_body(self, escape=None):
+        template = self.options.get("custom_body", self.options.get("template"))
+        return self.render_template(template, escape)
+
+    def render_custom_subject(self, escape=None):
+        template = self.options.get("custom_subject")
+        return self.render_template(template, escape)
 
     @property
     def custom_body(self):
-        template = self.options.get("custom_body", self.options.get("template"))
-        return self.render_template(template)
+        return self.render_custom_body()
 
     @property
     def custom_subject(self):
-        template = self.options.get("custom_subject")
-        return self.render_template(template)
+        return self.render_custom_subject()
 
     @property
     def groups(self):
