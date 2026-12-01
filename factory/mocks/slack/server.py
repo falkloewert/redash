@@ -99,7 +99,9 @@ class Handler(BaseHTTPRequestHandler):
         if token == "slow":
             time.sleep(7)
         with LOCK:
-            EVENTS.append({"token": token, "status": status, "payload": payload, "raw": raw.decode("utf-8", "replace")})
+            EVENTS.append(
+                {"token": token, "status": status, "payload": payload, "raw": raw.decode("utf-8", "replace")}
+            )
         self.send(status, answer)
 
     def log_message(self, fmt, *args):
