@@ -6,12 +6,6 @@ from redash.destinations import BaseDestination, register
 from redash.utils import json_dumps
 
 
-def slack_escape(value):
-    # Slack message text only treats &, < and > as control characters and shows every other HTML entity
-    # literally (https://api.slack.com/reference/surfaces/formatting#escaping): HTML escaping turned ' into &#x27;.
-    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
 class Slack(BaseDestination):
     @classmethod
     def configuration_schema(cls):
@@ -41,13 +35,11 @@ class Slack(BaseDestination):
                 "value": "{host}/alerts/{alert_id}".format(host=host, alert_id=alert.id),
             },
         ]
-        custom_body = alert.render_custom_body(escape=slack_escape)
-        if custom_body:
-            fields.append({"title": "Description", "value": custom_body})
+        if alert.custom_body:
+            fields.append({"title": "Description", "value": alert.custom_body})
         if new_state == "triggered":
-            custom_subject = alert.render_custom_subject(escape=slack_escape)
-            if custom_subject:
-                text = custom_subject
+            if alert.custom_subject:
+                text = alert.custom_subject
             else:
                 text = alert.name + " just triggered"
             color = "#c0392b"
