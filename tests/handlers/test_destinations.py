@@ -291,7 +291,7 @@ class TestSlackCustomTemplate(BaseTestCase):
 
         attachment = json.loads(mock_post.call_args.kwargs["data"])["attachments"][0]
         self.assertEqual(attachment["text"], f"{alert.name} went back to normal")
-        self.assertNotIn("&#x27;", attachment["fields"][2]["value"])
+        self.assertEqual(attachment["fields"][2]["value"], "Rows: [{'info': 'o\\'brien said \"R&amp;D &lt;ok&gt;\"'}]")
 
     def test_email_rendering_still_escapes_html(self):
         result = self.factory.create_query_result(
