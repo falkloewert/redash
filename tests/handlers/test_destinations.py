@@ -284,6 +284,15 @@ class TestSlackCustomTemplate(BaseTestCase):
         self.assertEqual(attachment["text"], 'Alert: o\'brien said "R&amp;D &lt;ok&gt;"')
         self.assertEqual(attachment["fields"][2]["value"], "Rows: [{'info': 'o\\'brien said \"R&amp;D &lt;ok&gt;\"'}]")
 
+        # The "back to normal" message carries the same description.
+        with mock.patch("redash.destinations.slack.requests.post") as mock_post:
+            mock_post.return_value = mock.Mock(status_code=200)
+            Slack(options).notify(alert, query, None, Alert.OK_STATE, None, "http://host", {}, options)
+
+        attachment = json.loads(mock_post.call_args.kwargs["data"])["attachments"][0]
+        self.assertEqual(attachment["text"], f"{alert.name} went back to normal")
+        self.assertNotIn("&#x27;", attachment["fields"][2]["value"])
+
     def test_email_rendering_still_escapes_html(self):
         result = self.factory.create_query_result(
             data={"rows": [{"info": "o'brien <b>"}], "columns": [{"name": "info", "type": "string"}]}

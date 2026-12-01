@@ -41,7 +41,7 @@ export async function firstSlackAttachment(request) {
 
 export const description = (attachment) => attachment.fields.find((f) => f.title === 'Description')?.value;
 
-// Redash's own HTML table rendering of query 1's row, as stored in the warehouse (factory/db-init).
+// Query 1's row as stored in the warehouse (factory/db-init/warehouse.sql).
 export const ROW = {
   user: "o'brien",
   info: "UPDATE orders SET status = 'held' WHERE team = 'R&D' AND total < 100",
