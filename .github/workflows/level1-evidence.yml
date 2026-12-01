@@ -1,0 +1,513 @@
+# managed by glass-factory kit v1.5.0 (4833ed1), rendered by install.sh from factory/evidence.config.sh: do not edit; change the config and run install.sh --update
+# Level 1 Evidence PR Workflow (rendered from the glass-factory kit template by install.sh)
+#
+# Runs factory/evidence/run-evidence.sh and publishes the proof on the pull request.
+#
+# Security & Reliability Architecture (2-Job Split):
+# - Job 1 (`evidence`): Executes PR code inside the isolated Level 0 Docker Compose sandbox with
+#   STRICTLY READ-ONLY permissions (`contents: read`, `persist-credentials: false`) so untrusted
+#   PR code, Dockerfiles, or npm scripts NEVER receive a repository write token.
+# - Job 2 (`publish-evidence`): Runs ONLY for same-repo PRs (and skips cancelled runs), NEVER checks
+#   out or executes PR code, downloads only the verified artifact bundle, publishes `proof.mp4`,
+#   the inline `proof-preview.gif` and the full-resolution step `screenshots/*.png`
+#   to `pr-<num>/` on the dedicated `factory-evidence-previews` branch (overwriting prior runs of the
+#   same PR to prevent unbounded bloat, with shallow-safe conflict retry), and posts a visual-first
+#   PR Evidence comment with an independent GitHub API scope cross-check.
+# - Video links: in a PUBLIC repository the MP4 is linked through jsDelivr, pinned to the commit
+#   SHA of the pushed preview branch (served as video/mp4 with range requests, so it also plays on
+#   phones). In a private repository jsDelivr cannot read it: the link stays a raw GitHub download
+#   and is labelled as such; the GIF at the top of the comment carries the flow on phones.
+#
+# Security defaults:
+# - Uses `pull_request` (NOT `pull_request_target`) so untrusted fork code never accesses elevated tokens.
+# - Fork PRs still run Job 1 and upload artifacts, while safely skipping Job 2.
+# - Never auto-merges. Humans stay in full control.
+# - Tip: If your org forbids any bot branch writes, set `ENABLE_INLINE_PR_PREVIEWS: "false"` and
+#   change Job 2's `contents: write` to `contents: read`.
+#
+# The two scope patterns in the "Independent GitHub API scope cross-check" below come from
+# SCOPE_VERIFICATION_RE / SCOPE_SENSITIVE_RE in factory/evidence.config.sh. Change them there
+# and run install.sh --update; do not edit them here.
+
+name: Level 1 Evidence Check
+
+on:
+  pull_request:
+    # BASE_BRANCHES in the project config
+    branches: ["main"]
+
+permissions: {}
+
+concurrency:
+  group: level1-evidence-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  ENABLE_INLINE_PR_PREVIEWS: "true"
+  PREVIEW_BRANCH: "factory-evidence-previews"
+  # Rendered from factory/evidence.config.sh (NOTIFY*).
+  NOTIFY: "none"
+  NOTIFY_NC_URL: ""
+  NOTIFY_NC_USER: ""
+  NOTIFY_NC_TALK_ROOM: ""
+  NOTIFY_RETENTION_DAYS: "30"
+
+jobs:
+  evidence:
+    name: Sandbox Tests, Proof Video & Quality Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout PR branch (read-only, no persisted git credentials)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute PR changed files for deterministic scope check
+        run: |
+          set -euo pipefail
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          git diff --no-renames --name-only "$BASE_SHA"...HEAD > /tmp/pr-changed-files.txt
+
+      - name: Run Level 0 + Level 1 Sandbox, Evidence Suite & Quality Gate
+        run: |
+          BASE_REF="${{ github.event.pull_request.base.sha }}" CHANGED_FILES="$(cat /tmp/pr-changed-files.txt)" ./factory/evidence/run-evidence.sh
+
+      - name: Upload Evidence Bundle (H.264 MP4, Smooth GIF, Full-Res Screenshots, Report)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: level1-evidence-pr-${{ github.event.pull_request.number }}
+          path: ./factory/artifacts/
+          retention-days: 14
+          if-no-files-found: warn
+
+  publish-evidence:
+    name: Publish Inline Previews & PR Evidence Comment
+    needs: evidence
+    if: ${{ !cancelled() && (needs.evidence.result == 'success' || needs.evidence.result == 'failure') && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+
+    steps:
+      - name: Download Evidence Bundle (no PR code checkout)
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: level1-evidence-pr-${{ github.event.pull_request.number }}
+          path: ./downloaded-artifacts
+
+      - name: Publish playable MP4, smooth GIF & full-res screenshots to preview branch (race-safe, bounded per PR)
+        id: previews
+        if: env.ENABLE_INLINE_PR_PREVIEWS == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          set -euo pipefail
+          MP4="./downloaded-artifacts/videos/proof.mp4"
+          GIF="./downloaded-artifacts/preview/proof-preview.gif"
+          SHOTS_DIR="./downloaded-artifacts/screenshots"
+
+          HAS_MP4=false
+          HAS_GIF=false
+          HAS_SHOTS=false
+          [[ -s "$MP4" ]] && HAS_MP4=true
+          [[ -s "$GIF" ]] && HAS_GIF=true
+          if [[ -d "$SHOTS_DIR" ]] && find "$SHOTS_DIR" -maxdepth 1 -name '*.png' -size +0c | grep -q .; then
+            HAS_SHOTS=true
+          fi
+
+          if [[ "$HAS_MP4" == "false" && "$HAS_GIF" == "false" && "$HAS_SHOTS" == "false" ]]; then
+            echo "published=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          WORK="$(mktemp -d)"
+          trap 'rm -rf "$WORK"' EXIT
+
+          REPO_URL="${{ github.server_url }}/${{ github.repository }}.git"
+          AUTH_B64="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          echo "::add-mask::${AUTH_B64}"
+          # Pass auth header via env vars instead of argv/URL so tokens never appear in .git/config or ps.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.${{ github.server_url }}/.extraheader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${AUTH_B64}"
+
+          # Overwrite a single pr-<num>/ folder per PR so re-runs do not accumulate stale folders.
+          REL_DIR="pr-${{ github.event.pull_request.number }}"
+          CACHE_BUST="${{ github.run_id }}-${{ github.run_attempt }}"
+
+          if git ls-remote --exit-code --heads "$REPO_URL" "$PREVIEW_BRANCH" >/dev/null 2>&1; then
+            git clone --depth 1 --branch "$PREVIEW_BRANCH" "$REPO_URL" "$WORK"
+          else
+            git init -q "$WORK"
+            git -C "$WORK" checkout -q --orphan "$PREVIEW_BRANCH"
+            git -C "$WORK" remote add origin "$REPO_URL"
+          fi
+
+          git -C "$WORK" config user.name "github-actions[bot]"
+          git -C "$WORK" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          copy_assets() {
+            rm -rf "$WORK/$REL_DIR"
+            mkdir -p "$WORK/$REL_DIR"
+            if [[ "$HAS_MP4" == "true" ]]; then
+              cp "$MP4" "$WORK/$REL_DIR/proof.mp4"
+            fi
+            if [[ "$HAS_GIF" == "true" ]]; then
+              cp "$GIF" "$WORK/$REL_DIR/proof-preview.gif"
+            fi
+            if [[ "$HAS_SHOTS" == "true" ]]; then
+              mkdir -p "$WORK/$REL_DIR/screenshots"
+              find "$SHOTS_DIR" -maxdepth 1 -name '*.png' -size +0c -exec cp {} "$WORK/$REL_DIR/screenshots/" \;
+            fi
+          }
+
+          # Bounded retry using shallow-safe fetch + reset --hard + reapply (never rebases grafted shallow roots).
+          PUSHED=false
+          for attempt in 1 2 3; do
+            copy_assets
+            git -C "$WORK" add -A "$REL_DIR"
+            if git -C "$WORK" diff --cached --quiet; then
+              PUSHED=true
+              break
+            fi
+            git -C "$WORK" commit -q -m "chore(evidence): update visual proof for PR #${{ github.event.pull_request.number }} (run ${CACHE_BUST})"
+            if git -C "$WORK" push -q origin "HEAD:refs/heads/$PREVIEW_BRANCH"; then
+              PUSHED=true
+              break
+            fi
+            if [[ "$attempt" -lt 3 ]]; then
+              echo "[evidence] Preview push raced on attempt $attempt; fetching latest tip and reapplying..."
+              git -C "$WORK" fetch --depth 1 origin "$PREVIEW_BRANCH"
+              git -C "$WORK" reset --hard FETCH_HEAD
+            fi
+          done
+
+          if [[ "$PUSHED" != "true" ]]; then
+            echo "[evidence] Failed to push inline previews after 3 attempts" >&2
+            exit 1
+          fi
+
+          BASE_URL="${{ github.server_url }}/${{ github.repository }}/blob/${PREVIEW_BRANCH}/${REL_DIR}"
+          # Commit of the preview branch that holds the files: jsDelivr caches branch URLs for 12 h,
+          # a SHA URL is immutable and always shows this run's video.
+          PREVIEW_SHA="$(git -C "$WORK" rev-parse HEAD)"
+          # jsDelivr only serves public GitHub repositories (and GitHub files up to 20 MB).
+          MP4_JSDELIVR=false
+          if [[ "$HAS_MP4" == "true" && "$REPO_PRIVATE" == "false" && "$(stat -c %s "$MP4")" -le 20971520 ]]; then
+            MP4_JSDELIVR=true
+          fi
+          echo "published=true" >> "$GITHUB_OUTPUT"
+          echo "base_url=${BASE_URL}" >> "$GITHUB_OUTPUT"
+          echo "rel_dir=${REL_DIR}" >> "$GITHUB_OUTPUT"
+          echo "preview_sha=${PREVIEW_SHA}" >> "$GITHUB_OUTPUT"
+          echo "mp4_jsdelivr=${MP4_JSDELIVR}" >> "$GITHUB_OUTPUT"
+          echo "cache_bust=${CACHE_BUST}" >> "$GITHUB_OUTPUT"
+          echo "has_mp4=${HAS_MP4}" >> "$GITHUB_OUTPUT"
+          echo "has_gif=${HAS_GIF}" >> "$GITHUB_OUTPUT"
+          echo "has_shots=${HAS_SHOTS}" >> "$GITHUB_OUTPUT"
+
+      - name: Post or Update PR Evidence Comment (with independent GitHub API scope cross-check)
+        uses: actions/github-script@v7
+        env:
+          PREVIEWS_PUBLISHED: ${{ steps.previews.outputs.published }}
+          BASE_URL: ${{ steps.previews.outputs.base_url }}
+          REL_DIR: ${{ steps.previews.outputs.rel_dir }}
+          PREVIEW_SHA: ${{ steps.previews.outputs.preview_sha }}
+          MP4_JSDELIVR: ${{ steps.previews.outputs.mp4_jsdelivr }}
+          CACHE_BUST: ${{ steps.previews.outputs.cache_bust }}
+          HAS_MP4: ${{ steps.previews.outputs.has_mp4 }}
+          HAS_GIF: ${{ steps.previews.outputs.has_gif }}
+          HAS_SHOTS: ${{ steps.previews.outputs.has_shots }}
+          EVIDENCE_RESULT: ${{ needs.evidence.result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- level1-evidence-report -->';
+            const reportPath = './downloaded-artifacts/EVIDENCE.md';
+            const gatePath = './downloaded-artifacts/quality-gate.json';
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            let reportBody = `# Level 1 Evidence Report – ${process.env.EVIDENCE_RESULT === 'success' ? 'PASS' : 'FAIL'}\n\n_No \`EVIDENCE.md\` report was produced (sandbox job status: \`${process.env.EVIDENCE_RESULT}\`). Inspect the workflow logs below._`;
+            if (fs.existsSync(reportPath)) {
+              reportBody = fs.readFileSync(reportPath, 'utf8');
+            }
+
+            // Rewrite local media paths to direct inline-renderable/playable GitHub URLs (works on private & public repos)
+            const baseUrl = process.env.BASE_URL || '';
+            const bust = process.env.CACHE_BUST ? `&v=${process.env.CACHE_BUST}` : '';
+            if (process.env.PREVIEWS_PUBLISHED === 'true' && baseUrl) {
+              if (process.env.MP4_JSDELIVR === 'true') {
+                // Public repo: jsDelivr serves video/mp4 with range requests (plays on phones), pinned to the commit SHA.
+                const { owner, repo } = context.repo;
+                const cdnUrl = `https://cdn.jsdelivr.net/gh/${owner}/${repo}@${process.env.PREVIEW_SHA}/${process.env.REL_DIR}/proof.mp4`;
+                reportBody = reportBody.replaceAll('(videos/proof.mp4)', `(${cdnUrl})`);
+              } else if (process.env.HAS_MP4 === 'true') {
+                // Private repo (or MP4 over 20 MB): raw GitHub download, application/octet-stream, no phone playback.
+                reportBody = reportBody
+                  .replace(/\[[^\]]*\]\(videos\/proof\.mp4\)/, `[Download MP4 (phones: use the GIF above)](${baseUrl}/proof.mp4?raw=true${bust})`);
+              } else {
+                reportBody = reportBody.replaceAll('(videos/proof.mp4)', `(${runUrl})`);
+              }
+              if (process.env.HAS_GIF === 'true') {
+                reportBody = reportBody.replaceAll('(preview/proof-preview.gif)', `(${baseUrl}/proof-preview.gif?raw=true${bust})`);
+              } else {
+                reportBody = reportBody.replace(/!\[[^\]]*\]\(preview\/proof-preview\.gif\)\n?/g, '');
+              }
+              if (process.env.HAS_SHOTS === 'true') {
+                reportBody = reportBody.replace(
+                  /\(screenshots\/([A-Za-z0-9._-]+\.png)\)/g,
+                  (_, file) => `(${baseUrl}/screenshots/${file}?raw=true${bust})`
+                );
+              } else {
+                reportBody = reportBody.replace(/!\[[^\]]*\]\(screenshots\/[^)]+\)\n?/g, '');
+              }
+            } else {
+              reportBody = reportBody
+                .replaceAll('(videos/proof.mp4)', `(${runUrl})`)
+                .replace(/!\[[^\]]*\]\((preview|screenshots)\/[^)]+\)\n?/g, '')
+                .trim();
+            }
+
+            // Honest, compact Form & Integrity Gate summary inside <details> (explicitly distinguished from functional proof)
+            let gateSection = '<details><summary><strong>Format &amp; Integrity Gates:</strong> no <code>quality-gate.json</code> produced</summary></details>';
+            if (fs.existsSync(gatePath)) {
+              try {
+                const gate = JSON.parse(fs.readFileSync(gatePath, 'utf8'));
+                const checks = Array.isArray(gate.checks) ? gate.checks : [];
+                const passedCount = checks.filter((c) => c.ok).length;
+                const rows = checks
+                  .map((c) => {
+                    const detail = String(c.detail || '').replaceAll('|', '\\|').replace(/\r?\n/g, ' ').trim();
+                    return `| ${c.ok ? 'PASS' : 'FAIL'} | \`${c.id}\` | ${detail} |`;
+                  })
+                  .join('\n');
+                gateSection = [
+                  `<details${gate.ok ? '' : ' open'}>`,
+                  `<summary><strong>Format &amp; Integrity Gates: ${passedCount}/${checks.length} ${gate.ok ? 'PASS' : 'FAIL'}</strong> (<code>${gate.mode}</code> – checks media quality, step pacing, skip guards &amp; diff disclosure)</summary>`,
+                  '',
+                  '| Status | Gate | Detail |',
+                  '|---|---|---|',
+                  rows,
+                  '',
+                  '</details>',
+                ].join('\n');
+              } catch (err) {
+                gateSection = `<details open><summary><strong>Format &amp; Integrity Gates: FAIL</strong></summary>\n\n_Malformed \`quality-gate.json\`: ${err.message}_\n\n</details>`;
+              }
+            }
+
+            // Independent GitHub API scope cross-check (ALWAYS runs, includes renames via previous_filename)
+            const prFiles = await github.paginate(github.rest.pulls.listFiles, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              pull_number: context.issue.number,
+              per_page: 100,
+            });
+            const changedPaths = [...new Set(prFiles.flatMap((f) => [f.filename, f.previous_filename].filter(Boolean)))];
+            // Rendered from factory/evidence.config.sh by install.sh (this job never checks out PR code).
+            const verificationRe = new RegExp("(^|[\\/._-])(tests?|__tests__|specs?|mocks?|evidence)([\\/._-]|$)|docker-compose|run-evidence\\.sh", 'i');
+            const sensitiveRe = new RegExp("(^|[\\/._-])(auth|security|migrations?|billing|payments?)([\\/._-]|$)|Dockerfile|\\.github\\/workflows\\/|\\.env|secret|evidence\\.config\\.sh", 'i');
+
+            const touchedVerification = changedPaths.filter((p) => verificationRe.test(p)).sort();
+            const touchedSensitive = changedPaths.filter((p) => sensitiveRe.test(p)).sort();
+
+            const undisclosedVerification = touchedVerification.filter((p) => !reportBody.includes(`\`${p}\``));
+            const undisclosedSensitive = touchedSensitive.filter((p) => !reportBody.includes(`\`${p}\``));
+
+            const apiAuditLines = [];
+            if (undisclosedSensitive.length > 0 || undisclosedVerification.length > 0) {
+              apiAuditLines.push('## ⚠️ Independent GitHub API Scope Discrepancy');
+              apiAuditLines.push(
+                'The following files were modified or renamed in this PR according to the GitHub API but were **not** disclosed in `EVIDENCE.md`:'
+              );
+              if (undisclosedSensitive.length > 0) {
+                apiAuditLines.push(
+                  '- **Undisclosed sensitive paths (manual security review mandatory):**',
+                  ...undisclosedSensitive.map((p) => `  - \`${p}\``)
+                );
+              }
+              if (undisclosedVerification.length > 0) {
+                apiAuditLines.push(
+                  '- **Undisclosed test / mock / sandbox files (inspect assertions carefully):**',
+                  ...undisclosedVerification.map((p) => `  - \`${p}\``)
+                );
+              }
+            } else if (!reportBody.includes('## Scope & Verification Integrity')) {
+              apiAuditLines.push('## Scope & Verification Integrity (GitHub API)');
+              apiAuditLines.push(
+                touchedVerification.length
+                  ? `- **Modified test / mock / sandbox files:** ${touchedVerification.map((p) => `\`${p}\``).join(', ')}`
+                  : '- **Test / mock / sandbox files:** Unchanged in this PR.'
+              );
+              apiAuditLines.push(
+                touchedSensitive.length
+                  ? `- **Sensitive paths touched (manual review required):** ${touchedSensitive.map((p) => `\`${p}\``).join(', ')}`
+                  : '- **Sensitive paths:** None detected.'
+              );
+            }
+
+            const body = [
+              marker,
+              reportBody.trim(),
+              '',
+              gateSection,
+              ...(apiAuditLines.length ? ['', apiAuditLines.join('\n')] : []),
+              '',
+              '---',
+              `[Workflow run & raw artifact archive](${runUrl})`,
+            ].join('\n');
+
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              per_page: 100,
+            });
+
+            const existing = comments.find(
+              (c) => c.user?.login === 'github-actions[bot]' && c.body && c.body.includes(marker)
+            );
+            if (existing) {
+              await github.rest.issues.updateComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                comment_id: existing.id,
+                body,
+              });
+            } else {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: context.issue.number,
+                body,
+              });
+            }
+
+      # Push notification with the proof video (NOTIFY in evidence.config.sh). Never fails the
+      # job; without the secret NEXTCLOUD_NOTIFY_APP_PASSWORD the script skips. PR title and URL
+      # reach the script only through env, never through ${{ }} inside run.
+      - name: Notify reviewer in Nextcloud Talk (proof video + result)
+        if: env.NOTIFY == 'nextcloud-talk'
+        continue-on-error: true
+        env:
+          NC_URL: ${{ env.NOTIFY_NC_URL }}
+          NC_USER: ${{ env.NOTIFY_NC_USER }}
+          NC_TALK_ROOM: ${{ env.NOTIFY_NC_TALK_ROOM }}
+          NC_RETENTION_DAYS: ${{ env.NOTIFY_RETENTION_DAYS }}
+          NC_APP_PASSWORD: ${{ secrets.NEXTCLOUD_NOTIFY_APP_PASSWORD }}
+          EVIDENCE_RESULT: ${{ needs.evidence.result }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO_NAME: ${{ github.event.repository.name }}
+        run: |
+          cat > "$RUNNER_TEMP/nextcloud-talk.mjs" <<'NOTIFY_SCRIPT_EOF'
+          // Notify a reviewer in Nextcloud Talk: upload the proof video into the bot
+          // account's files and share it into a Talk room with a caption, so the video
+          // plays in the Talk app (also for private repos). Without a video, the caption
+          // is posted as a plain chat message. Old uploads are removed after
+          // NC_RETENTION_DAYS (their messages then show the file as gone).
+          //
+          //   NC_URL, NC_USER, NC_APP_PASSWORD, NC_TALK_ROOM   (required)
+          //   NC_FOLDER (default "Evidence"), NC_RETENTION_DAYS (default 30)
+          //   node nextcloud-talk.mjs --caption "<text>" [--video <file.mp4>] [--name <upload name>]
+          import fs from 'node:fs';
+          import path from 'node:path';
+          import { parseArgs } from 'node:util';
+
+          const { values: args } = parseArgs({
+            options: { caption: { type: 'string' }, video: { type: 'string' }, name: { type: 'string' } },
+          });
+          const env = process.env;
+          for (const key of ['NC_URL', 'NC_USER', 'NC_APP_PASSWORD', 'NC_TALK_ROOM']) {
+            if (!env[key]) {
+              console.log(`[notify] ${key} not set, skipping Nextcloud Talk notification`);
+              process.exit(0);
+            }
+          }
+          if (!args.caption) throw new Error('--caption is required');
+
+          const base = env.NC_URL.replace(/\/+$/, '');
+          const folder = env.NC_FOLDER || 'Evidence';
+          const retentionDays = Number(env.NC_RETENTION_DAYS || 30);
+          const auth = 'Basic ' + Buffer.from(`${env.NC_USER}:${env.NC_APP_PASSWORD}`).toString('base64');
+          const dav = `${base}/remote.php/dav/files/${encodeURIComponent(env.NC_USER)}/${encodeURIComponent(folder)}`;
+          const ocs = { Authorization: auth, 'OCS-APIRequest': 'true', Accept: 'application/json' };
+
+          async function call(method, url, { headers = {}, body, ok = [] } = {}) {
+            const res = await fetch(url, { method, headers: { Authorization: auth, ...headers }, body });
+            if (!res.ok && !ok.includes(res.status)) {
+              throw new Error(`${method} ${url.replace(base, '')} -> HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
+            }
+            return res;
+          }
+
+          async function postMessage(message) {
+            await call('POST', `${base}/ocs/v2.php/apps/spreed/api/v1/chat/${env.NC_TALK_ROOM}`, {
+              headers: { ...ocs, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ message }),
+            });
+          }
+
+          async function shareVideo(file, name) {
+            await call('MKCOL', dav, { ok: [405] }); // 405: folder exists
+            const safeName = path.basename(name).replace(/[^A-Za-z0-9._-]/g, '_');
+            await call('PUT', `${dav}/${encodeURIComponent(safeName)}`, {
+              headers: { 'Content-Type': 'video/mp4' },
+              body: fs.readFileSync(file),
+            });
+            const form = new URLSearchParams({
+              path: `/${folder}/${safeName}`,
+              shareType: '10', // Talk room
+              shareWith: env.NC_TALK_ROOM,
+              talkMetaData: JSON.stringify({ caption: args.caption }),
+            });
+            await call('POST', `${base}/ocs/v2.php/apps/files_sharing/api/v1/shares`, {
+              headers: { ...ocs, 'Content-Type': 'application/x-www-form-urlencoded' },
+              body: form,
+            });
+          }
+
+          async function cleanup() {
+            const res = await call('PROPFIND', dav, {
+              headers: { Depth: '1', 'Content-Type': 'application/xml' },
+              body: '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified/></d:prop></d:propfind>',
+              ok: [404],
+            });
+            if (res.status === 404) return;
+            const xml = await res.text();
+            const cutoff = Date.now() - retentionDays * 86400_000;
+            for (const [, href, modified] of xml.matchAll(/<d:href>([^<]+)<\/d:href>[\s\S]*?<d:getlastmodified>([^<]+)<\/d:getlastmodified>/g)) {
+              if (href.endsWith('/') || Date.parse(modified) >= cutoff) continue;
+              await call('DELETE', new URL(href, base).href, { ok: [404] });
+              console.log(`[notify] removed old upload ${decodeURIComponent(href.split('/').pop())}`);
+            }
+          }
+
+          if (args.video && fs.existsSync(args.video)) {
+            await shareVideo(args.video, args.name || path.basename(args.video));
+            console.log(`[notify] video shared into Talk room ${env.NC_TALK_ROOM}`);
+          } else {
+            await postMessage(args.caption);
+            console.log(`[notify] message posted to Talk room ${env.NC_TALK_ROOM} (no video)`);
+          }
+          await cleanup().catch((err) => console.log(`[notify] cleanup skipped: ${err.message}`));
+          NOTIFY_SCRIPT_EOF
+          if [ "$EVIDENCE_RESULT" = "success" ]; then head="✅ PASS"; else head="❌ FAIL"; fi
+          summary=""
+          if [ -f downloaded-artifacts/EVIDENCE.md ]; then
+            summary="$(grep -E '^- \*\*[^*]*(checks|Tests|E2E)[^*]*:\*\*' downloaded-artifacts/EVIDENCE.md | head -n 2 | sed -E 's/\*\*//g; s/^- //; s/ in [0-9.]+s$//')"
+          fi
+          caption="$(printf '%s · %s PR #%s: %s\n%s\n%s' "$head" "$REPO_NAME" "$PR_NUMBER" "$PR_TITLE" "$summary" "$PR_URL")"
+          node "$RUNNER_TEMP/nextcloud-talk.mjs" --caption "$caption" \
+            --video downloaded-artifacts/videos/proof.mp4 --name "$REPO_NAME-pr$PR_NUMBER-run$GITHUB_RUN_ID.mp4"

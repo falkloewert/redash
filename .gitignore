@@ -28,3 +28,4 @@ npm-debug.log
 
 client/visual-tests/.results
 client/e2e/.results
+factory/artifacts/

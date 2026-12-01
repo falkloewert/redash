@@ -1,0 +1,232 @@
+# Factory sandbox (glass-factory Level 0 + Level 1): Redash server, RQ worker and scheduler (all built from
+# this checkout), Redis, PostgreSQL (Redash's own database plus a "warehouse" database it queries), a Slack
+# webhook mock, Mailpit as the SMTP server and the kit's seed-reset. No internet, no real credentials.
+# See AGENTS.md, "Factory sandbox".
+#
+#   docker compose -f docker-compose.factory.yml up -d --build --wait
+#   factory/smoke.sh
+#   docker compose -f docker-compose.factory.yml down -v
+#
+# Evidence run (pytest, smoke, Playwright proof video, quality gate; config in factory/evidence.config.sh):
+#   factory/evidence/run-evidence.sh
+#
+# The browser inside the sandbox uses http://web:5000 (Redash) and http://slack-mock:8080 (Slack mock page).
+# Parallel runs: set COMPOSE_PROJECT_NAME and the FACTORY_*_PORT variables.
+
+# Own project name: without it Compose uses the folder name (redash), the usual name of a real install.
+name: redash-factory
+
+x-redash: &redash
+  build:
+    context: .
+    args:
+      install_groups: "main,all_ds,dev"   # same groups as upstream CI (.github/workflows/ci.yml)
+  environment: &redash-env
+    REDASH_DATABASE_URL: postgresql://redash:local_dev_only@db:5432/redash_factory
+    REDASH_REDIS_URL: redis://redis:6379/0
+    REDASH_COOKIE_SECRET: local-dev-only-cookie-secret
+    REDASH_SECRET_KEY: local-dev-only-datasource-secret   # encrypts data source options in seed.sql
+    REDASH_HOST: http://web:5000
+    REDASH_LOG_LEVEL: INFO
+    REDASH_VERSION_CHECK: "false"        # would call version.redash.io
+    REDASH_RATELIMIT_ENABLED: "false"
+    REDASH_ENFORCE_CSRF: "true"
+    REDASH_MAIL_SERVER: mailpit
+    REDASH_MAIL_PORT: "1025"
+    REDASH_MAIL_DEFAULT_SENDER: redash@factory.local
+    REDASH_WEB_WORKERS: "2"
+    WORKERS_COUNT: "2"
+    PYTHONUNBUFFERED: "1"
+  networks: [sandbox]
+
+services:
+  db:
+    image: postgres:18-alpine   # same major as upstream compose.yaml and CI
+    command: ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off", "-c", "synchronous_commit=off"]
+    environment:
+      POSTGRES_USER: redash
+      POSTGRES_PASSWORD: local_dev_only
+      POSTGRES_DB: redash_factory
+    volumes:
+      - ./factory/db-init/warehouse.sql:/docker-entrypoint-initdb.d/10-warehouse.sql:ro
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "redash", "-d", "redash_factory", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [sandbox]
+
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [sandbox]
+
+  # Tables on a fresh database (create_tables stamps the newest migration), migrations on an existing one.
+  migrate:
+    <<: *redash
+    command: ["sh", "-c", "./manage.py database create_tables && ./manage.py db upgrade"]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    <<: *redash
+    command: ["server"]
+    ports:
+      - "127.0.0.1:${FACTORY_WEB_PORT:-18500}:5000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+    healthcheck:
+      # /ping answers without a login; /status (needs a login) would also check database and Redis.
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:5000/ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 5s
+
+  # RQ workers (supervisord, all queues): run queries, check alerts, send notifications.
+  worker:
+    <<: *redash
+    command: ["worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+      slack-mock:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/app/bin/docker-entrypoint", "workers_healthcheck"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 5s
+
+  # RQ scheduler: periodic jobs (scheduled query refreshes, cleanups).
+  scheduler:
+    <<: *redash
+    command: ["scheduler"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      redis:
+        condition: service_healthy
+
+  # Slack incoming-webhook mock (factory/mocks/slack): stores every message, page at / shows them as Slack
+  # would, /_mock/events (JSON), DELETE /_mock/events. Failure triggers in the module docstring.
+  slack-mock:
+    image: python:3.13-alpine
+    command: ["python", "/mock/server.py"]
+    volumes:
+      - ./factory/mocks/slack:/mock:ro
+    ports:
+      - "127.0.0.1:${FACTORY_SLACK_PORT:-18501}:8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [sandbox]
+
+  # SMTP server for the sandbox (alert and invite mails): catches every mail, page at http://mailpit:8025.
+  mailpit:
+    image: axllent/mailpit:v1.27.11
+    environment:
+      MP_SMTP_AUTH_ACCEPT_ANY: "true"
+      MP_SMTP_AUTH_ALLOW_INSECURE: "true"
+    ports:
+      - "127.0.0.1:${FACTORY_MAIL_PORT:-18502}:8025"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8025/livez"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [sandbox]
+
+  # Back to factory/seed.sql before every browser test (kit service, refuses anything but a
+  # *_factory database on this network).
+  seed-reset:
+    build: ./factory/evidence/seed-reset
+    environment:
+      DATABASE_URL: postgresql://redash:local_dev_only@db:5432/redash_factory
+    volumes:
+      - ./factory/seed.sql:/seed/seed.sql:ro
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/health"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    networks: [sandbox]
+
+  # PostgreSQL and Redis for pytest only: the suite drops and creates every table and flushes Redis.
+  testdb:
+    image: postgres:18-alpine
+    command: ["postgres", "-c", "fsync=off", "-c", "full_page_writes=off", "-c", "synchronous_commit=off"]
+    environment:
+      POSTGRES_HOST_AUTH_METHOD: trust
+      POSTGRES_DB: tests
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "tests", "-h", "127.0.0.1"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [sandbox]
+
+  testredis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    networks: [sandbox]
+
+  # pytest (same image and groups as upstream CI): idles until run-evidence.sh execs the suite.
+  unit:
+    <<: *redash
+    command: ["sleep", "infinity"]
+    environment:
+      <<: *redash-env
+      REDASH_DATABASE_URL: postgresql://postgres@testdb/tests
+      REDASH_REDIS_URL: redis://testredis:6379/0
+    volumes:
+      - ./factory/unit:/factory-unit:ro
+    depends_on:
+      testdb:
+        condition: service_healthy
+      testredis:
+        condition: service_healthy
+
+  # Playwright browser tests (profile "evidence", started by factory/evidence/run-evidence.sh).
+  evidence:
+    profiles: ["evidence"]
+    build:
+      context: ./factory/evidence
+    user: "${LOCAL_UID:-1000}:${LOCAL_GID:-1000}"
+    depends_on:
+      web:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+      slack-mock:
+        condition: service_healthy
+      seed-reset:
+        condition: service_healthy
+    volumes:
+      - ${ARTIFACTS_DIR:-./factory/artifacts}:/artifacts
+    networks: [sandbox]
+
+networks:
+  sandbox:
