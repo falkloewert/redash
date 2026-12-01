@@ -226,6 +226,7 @@ services:
         condition: service_healthy
     volumes:
       - ${ARTIFACTS_DIR:-./factory/artifacts}:/artifacts
+      - ./factory/fixtures:/fixtures:ro
     networks: [sandbox]
 
 networks:

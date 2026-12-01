@@ -10,6 +10,9 @@ MOCK_URL=http://slack-mock:8080
 APP_PORT_VAR=FACTORY_WEB_PORT
 MOCK_PORT_VAR=FACTORY_SLACK_PORT
 
+# The browser loads the user's avatar from Gravatar: a local image instead (factory/fixtures).
+ROUTED_FIXTURES="https://www.gravatar.com/** => /fixtures/avatar.png"
+
 # Redash database back to factory/seed.sql (kit seed-reset), Slack mock and Mailpit empty.
 RESET_REQUESTS="POST http://seed-reset:8090/reset; DELETE $MOCK_URL/_mock/events; DELETE http://mailpit:8025/api/v1/messages"
 
@@ -19,6 +22,10 @@ UNIT_RUNNER=service
 UNIT_SERVICE=unit
 UNIT_LABEL="pytest (tests/)"
 UNIT_CMD='pytest -p no:cacheprovider -q --junitxml=/tmp/junit.xml tests/ >/tmp/pytest.log 2>&1; tail -n 5 /tmp/pytest.log | sed "s/^/# /"; python3 /factory-unit/junit-tap.py /tmp/junit.xml'
+# Upstream skips this one on purpose (@skip: "sqlalchemy-searchable > 1.0 doesn't support searching for emails").
+KNOWN_SKIPS="
+tests.models.test_queries.QueryTest::test_search_query_parser_emails
+"
 SMOKE_CMD="factory/smoke.sh"
 
 ENVIRONMENT_DESC='Redash `web` + RQ `worker` + `scheduler` + Redis + PostgreSQL `db` (Redash and warehouse) + Slack mock `slack-mock` + Mailpit, no internet'
